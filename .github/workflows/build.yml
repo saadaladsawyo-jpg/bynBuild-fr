@@ -35,6 +35,16 @@ jobs:
           cp native/MainActivity.kt android/app/src/main/kotlin/com/shield/shield_app/MainActivity.kt
           python3 tools/patch_android.py
 
+      - name: Launcher icons from logo
+        run: |
+          command -v convert >/dev/null || sudo apt-get install -y imagemagick
+          for p in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            d=${p%%:*}
+            s=${p##*:}
+            mkdir -p android/app/src/main/res/mipmap-$d
+            convert assets/logo.png -resize ${s}x${s} android/app/src/main/res/mipmap-$d/ic_launcher.png
+          done
+
       - name: Build release APK
         run: |
           flutter pub get
@@ -42,5 +52,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: shield-app-apk
+          name: almukafih-apk
           path: build/app/outputs/flutter-apk/app-release.apk

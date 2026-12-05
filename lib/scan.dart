@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
@@ -23,6 +24,11 @@ class Finding {
   String? sha, vt;
   bool busy = false;
   Level get level => score >= 7 ? Level.high : (score >= 4 ? Level.medium : Level.safe);
+}
+
+Future<bool> askStorage() async {
+  if (await Permission.manageExternalStorage.request().isGranted) return true;
+  return await Permission.storage.request().isGranted;
 }
 
 // ───────────────────────── فحص التطبيقات ─────────────────────────
@@ -83,23 +89,23 @@ Future<(int, List<Finding>)> scanApps() async {
   return (n, out);
 }
 
-// ───────────────────────── فحص الملفات ─────────────────────────
+// ───────────────────────── فحص الملفات (في Isolate منفصل) ─────────────────────────
 
 const _exeExt = <String>{'exe', 'bat', 'cmd', 'scr', 'vbs', 'jar', 'msi', 'com', 'ps1', 'sh', 'apk', 'dex'};
 const _media = <String>{'jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf', 'mp3', 'mp4'};
 final _dbl = RegExp(
     r'\.(jpe?g|png|gif|pdf|docx?|xlsx?|pptx?|mp[34]|txt|zip|rar|heic|webp)\.(apk|exe|bat|cmd|scr|js|vbs|jar|sh|msi|com|ps1)$');
 
-Future<List<int>> _head(File f, int n) async {
-  final raf = await f.open();
+List<int> _head(File f) {
+  final raf = f.openSync();
   try {
-    return await raf.read(n);
+    return raf.readSync(4);
   } finally {
-    await raf.close();
+    raf.closeSync();
   }
 }
 
-Future<Finding?> _checkFile(File file) async {
+Map<String, Object>? _checkSync(File file) {
   final path = file.path;
   final name = path.split('/').last;
   final low = name.toLowerCase();
@@ -109,8 +115,8 @@ Future<Finding?> _checkFile(File file) async {
   final r = <String>[];
   try {
     if (low.contains('eicar') || ext == 'com' || ext == 'txt') {
-      if (await file.length() <= 1024) {
-        final t = String.fromCharCodes(await file.readAsBytes());
+      if (file.lengthSync() <= 1024) {
+        final t = String.fromCharCodes(file.readAsBytesSync());
         if (t.contains('EICAR-STANDARD-ANTIVIRUS-TEST-FILE')) {
           s += 10;
           r.add('ملف اختبار EICAR (ملف تجريبي تتعرف عليه برامج الحماية)');
@@ -127,7 +133,7 @@ Future<Finding?> _checkFile(File file) async {
           : 'ملف قابل للتنفيذ وما له استخدام عادي على الجوال');
     }
     if (_media.contains(ext)) {
-      final h = await _head(file, 4);
+      final h = _head(file);
       if (h.length >= 2 && h[0] == 0x4D && h[1] == 0x5A) {
         s += 8;
         r.add('ملف تنفيذي (Windows) متخفي بامتداد ملف عادي');
@@ -138,26 +144,33 @@ Future<Finding?> _checkFile(File file) async {
     }
   } catch (_) {}
   if (s < 4) return null;
-  return Finding(name, path, app: false, score: s, reasons: r);
+  return {'name': name, 'id': path, 'score': s, 'reasons': r};
 }
 
-Future<void> scanFiles({
-  required bool Function() cancelled,
-  required void Function(int, String) onProgress,
-  required void Function(Finding) onFound,
-}) async {
-  final root = Directory('/storage/emulated/0');
-  if (!await root.exists()) throw 'تعذر الوصول إلى التخزين';
+void _scanWorker(SendPort port) {
   var n = 0;
-  await for (final e in root.list(recursive: true, followLinks: false).handleError((_) {})) {
-    if (cancelled()) break;
-    if (e is! File) continue;
-    n++;
-    if (n % 40 == 0) onProgress(n, e.path);
-    final f = await _checkFile(e);
-    if (f != null) onFound(f);
+  void walk(Directory d) {
+    List<FileSystemEntity> l;
+    try {
+      l = d.listSync(followLinks: false);
+    } catch (_) {
+      return;
+    }
+    for (final e in l) {
+      if (e is Directory) {
+        walk(e);
+        continue;
+      }
+      if (e is! File) continue;
+      n++;
+      if (n % 300 == 0) port.send({'t': 'p', 'n': n, 'p': e.path});
+      final f = _checkSync(e);
+      if (f != null) port.send({'t': 'f', ...f});
+    }
   }
-  onProgress(n, '');
+
+  walk(Directory('/storage/emulated/0'));
+  port.send({'t': 'done', 'n': n});
 }
 
 // ───────────────────────── VirusTotal ─────────────────────────
@@ -197,6 +210,13 @@ class _ScanPageState extends State<ScanPage> {
   String status = '';
   int appsCount = 0, filesCount = 0;
   final results = <Finding>[];
+  Isolate? _iso;
+
+  @override
+  void dispose() {
+    _iso?.kill(priority: Isolate.immediate);
+    super.dispose();
+  }
 
   void _snack(String t) {
     if (!mounted) return;
@@ -205,19 +225,52 @@ class _ScanPageState extends State<ScanPage> {
       ..showSnackBar(SnackBar(content: Text(t)));
   }
 
-  Future<bool> _perm() async {
-    if (await Permission.manageExternalStorage.request().isGranted) return true;
-    return await Permission.storage.request().isGranted;
+  Future<void> _runFiles(Set<String> ignored) async {
+    final rp = ReceivePort();
+    final fin = Completer<void>();
+    try {
+      _iso = await Isolate.spawn(_scanWorker, rp.sendPort, onExit: rp.sendPort);
+    } catch (_) {
+      rp.close();
+      _snack('تعذر بدء فحص الملفات');
+      return;
+    }
+    rp.listen((dynamic m) {
+      if (m == null) {
+        if (!fin.isCompleted) fin.complete();
+        return;
+      }
+      final t = m['t'];
+      if (t == 'p') {
+        if (mounted) {
+          setState(() {
+            filesCount = m['n'] as int;
+            status = 'تم فحص $filesCount ملف\n${m['p']}';
+          });
+        }
+      } else if (t == 'f') {
+        final f = Finding(m['name'] as String, m['id'] as String,
+            app: false, score: m['score'] as int, reasons: List<String>.from(m['reasons'] as List));
+        if (!ignored.contains(f.id)) results.add(f);
+      } else if (t == 'done') {
+        filesCount = m['n'] as int;
+        if (!fin.isCompleted) fin.complete();
+      }
+    });
+    await fin.future;
+    rp.close();
+    _iso = null;
   }
 
   Future<void> _scan({required bool apps, required bool files}) async {
     if (busy) return;
     var doFiles = files;
-    if (doFiles && !await _perm()) {
+    if (doFiles && !await askStorage()) {
       _snack('لازم تعطي صلاحية الوصول لكل الملفات عشان نفحصها');
       if (!apps) return;
       doFiles = false;
     }
+    final ignored = (prefs.getStringList('ignored') ?? []).toSet();
     setState(() {
       busy = true;
       cancel = false;
@@ -232,25 +285,17 @@ class _ScanPageState extends State<ScanPage> {
         setState(() => status = 'جاري فحص التطبيقات...');
         final (n, found) = await scanApps();
         appsCount = n;
-        results.addAll(found);
+        results.addAll(found.where((f) => !ignored.contains(f.id)));
       }
-      if (doFiles && !cancel) {
-        await scanFiles(
-          cancelled: () => cancel,
-          onProgress: (n, p) {
-            if (!mounted) return;
-            setState(() {
-              filesCount = n;
-              status = p.isEmpty ? 'تم فحص $n ملف' : 'تم فحص $n ملف\n$p';
-            });
-          },
-          onFound: results.add,
-        );
-      }
+      if (doFiles && !cancel) await _runFiles(ignored);
     } catch (e) {
       _snack('صار خطأ أثناء الفحص: $e');
     }
     results.sort((a, b) => b.score.compareTo(a.score));
+    if (!cancel) {
+      prefs.setString('last_scan',
+          '${fmtDateTime(DateTime.now())}|${results.length}|$appsCount|$filesCount');
+    }
     if (mounted) {
       setState(() {
         busy = false;
@@ -258,6 +303,11 @@ class _ScanPageState extends State<ScanPage> {
         status = '';
       });
     }
+  }
+
+  void _stop() {
+    cancel = true;
+    _iso?.kill(priority: Isolate.immediate);
   }
 
   Future<void> _vt(Finding f) async {
@@ -280,6 +330,14 @@ class _ScanPageState extends State<ScanPage> {
       f.vt = 'تعذر قراءة الملف';
     }
     if (mounted) setState(() => f.busy = false);
+  }
+
+  void _ignore(Finding f) {
+    final l = prefs.getStringList('ignored') ?? [];
+    if (!l.contains(f.id)) l.add(f.id);
+    prefs.setStringList('ignored', l);
+    setState(() => results.remove(f));
+    _snack('انضاف للقائمة البيضاء، ما راح يظهر بالفحص الجاي');
   }
 
   Future<void> _delete(Finding f) async {
@@ -322,7 +380,8 @@ class _ScanPageState extends State<ScanPage> {
         padding: const EdgeInsets.all(12),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Row(children: [
-            GlassIcon(f.app ? Icons.android : Icons.insert_drive_file_outlined, size: 22, color: col),
+            GlassIcon(f.app ? Icons.android_rounded : Icons.insert_drive_file_rounded,
+                size: 22, color: col),
             const SizedBox(width: 10),
             Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -349,20 +408,24 @@ class _ScanPageState extends State<ScanPage> {
               child: Text(f.vt!, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
             ),
           const SizedBox(height: 4),
-          Row(children: [
+          Wrap(spacing: 4, children: [
             if (!f.app || f.sha != null)
               TextButton.icon(
                 onPressed: f.busy ? null : () => _vt(f),
                 icon: f.busy
                     ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                    : const Icon(Icons.travel_explore, size: 18),
+                    : const Icon(Icons.travel_explore_rounded, size: 18),
                 label: const Text('VirusTotal'),
               ),
-            const Spacer(),
+            TextButton.icon(
+              onPressed: () => _ignore(f),
+              icon: const Icon(Icons.verified_user_outlined, size: 18),
+              label: const Text('تجاهل'),
+            ),
             TextButton.icon(
               style: TextButton.styleFrom(foregroundColor: Colors.red.shade400),
               onPressed: () => f.app ? _uninstall(f) : _delete(f),
-              icon: const Icon(Icons.delete_outline, size: 18),
+              icon: const Icon(Icons.delete_outline_rounded, size: 18),
               label: Text(f.app ? 'إزالة' : 'حذف'),
             ),
           ]),
@@ -376,45 +439,44 @@ class _ScanPageState extends State<ScanPage> {
     final g = Gx.of(context);
     final dim = Theme.of(context).colorScheme.onSurface.withOpacity(.7);
     String title, sub;
-    IconData icon;
     Color col;
     final anyHigh = results.any((r) => r.level == Level.high);
+    final last = (prefs.getString('last_scan') ?? '').split('|');
     if (busy) {
       title = 'جاري الفحص...';
       sub = status;
-      icon = Icons.radar;
       col = g.accent;
     } else if (done && results.isEmpty) {
       title = 'جهازك نظيف';
       sub = 'تم فحص $appsCount تطبيق و $filesCount ملف وما لقينا شي مشبوه';
-      icon = Icons.verified_user_outlined;
       col = Colors.green.shade400;
     } else if (done) {
       title = 'لقينا ${results.length} عنصر مشبوه';
       sub = 'تم فحص $appsCount تطبيق و $filesCount ملف';
-      icon = Icons.gpp_maybe_outlined;
       col = anyHigh ? Colors.red.shade400 : Colors.orange.shade600;
     } else {
       title = 'جاهز للفحص';
-      sub = 'افحص تطبيقاتك وملفاتك بضغطة وحدة';
-      icon = Icons.shield_outlined;
+      sub = last.length == 4
+          ? 'آخر فحص: ${last[0]}\nالنتيجة: ${last[1]} عنصر مشبوه'
+          : 'افحص تطبيقاتك وملفاتك بضغطة وحدة';
       col = g.accent;
     }
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
       children: [
-        const Header('درع الحماية', Icons.shield_outlined),
+        const Text(appName, style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
         const SizedBox(height: 14),
         Glass(
           radius: 28,
-          padding: const EdgeInsets.all(22),
+          padding: const EdgeInsets.fromLTRB(22, 22, 22, 20),
           child: SizedBox(
             width: double.infinity,
             child: Column(children: [
-              GlassIcon(icon, size: 54, color: col),
-              const SizedBox(height: 12),
-              Text(title, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+              Image.asset('assets/logo.png', width: 130, height: 130, cacheWidth: 390),
+              const SizedBox(height: 14),
+              Text(title,
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: col)),
               const SizedBox(height: 6),
               Text(sub,
                   textAlign: TextAlign.center,
@@ -434,19 +496,19 @@ class _ScanPageState extends State<ScanPage> {
         ),
         const SizedBox(height: 12),
         if (busy)
-          GlassButton('إيقاف الفحص', Icons.stop_circle_outlined, () => cancel = true,
-              color: Colors.red.shade400)
+          GlassButton('إيقاف الفحص', Icons.stop_circle_rounded, _stop, color: Colors.red.shade400)
         else ...[
-          GlassButton('فحص شامل (تطبيقات + ملفات)', Icons.radar,
+          GlassButton('فحص شامل (تطبيقات + ملفات)', Icons.radar_rounded,
               () => _scan(apps: true, files: true)),
           const SizedBox(height: 10),
           Row(children: [
             Expanded(
-                child: GlassButton('التطبيقات', Icons.apps, () => _scan(apps: true, files: false))),
+                child: GlassButton(
+                    'التطبيقات', Icons.apps_rounded, () => _scan(apps: true, files: false))),
             const SizedBox(width: 10),
             Expanded(
                 child: GlassButton(
-                    'الملفات', Icons.folder_open, () => _scan(apps: false, files: true))),
+                    'الملفات', Icons.folder_open_rounded, () => _scan(apps: false, files: true))),
           ]),
         ],
         const SizedBox(height: 10),
@@ -457,6 +519,11 @@ class _ScanPageState extends State<ScanPage> {
         ),
         const SizedBox(height: 14),
         ...results.map(_card),
+        const SizedBox(height: 18),
+        Center(
+          child: Text('© سعد حمود',
+              style: TextStyle(fontSize: 11.5, color: dim, fontWeight: FontWeight.w600)),
+        ),
       ],
     );
   }

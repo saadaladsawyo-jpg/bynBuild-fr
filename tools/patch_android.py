@@ -7,6 +7,7 @@ s = manifest.read_text(encoding='utf-8')
 perms = [
     '<uses-permission android:name="android.permission.INTERNET"/>',
     '<uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>',
+    '<uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>',
     '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>',
     '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>',
     '<uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION"/>',
@@ -19,7 +20,7 @@ s = re.sub(r'(<manifest[^>]*>)',
            lambda m: m.group(1) + '\n    ' + '\n    '.join(perms),
            s, count=1)
 s = s.replace('<application', '<application android:requestLegacyExternalStorage="true"', 1)
-s = re.sub(r'android:label="[^"]*"', 'android:label="درع الحماية"', s, count=1)
+s = re.sub(r'android:label="[^"]*"', 'android:label="المكافح"', s, count=1)
 manifest.write_text(s, encoding='utf-8')
 
 # رفع إصدار Kotlin لتوافق المكتبات الحديثة

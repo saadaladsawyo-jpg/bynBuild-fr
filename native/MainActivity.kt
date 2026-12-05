@@ -6,6 +6,8 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.os.StatFs
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -34,6 +36,28 @@ class MainActivity : FlutterActivity() {
                         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         startActivity(i)
                         result.success(true)
+                    }
+
+                    "packages" -> {
+                        try {
+                            @Suppress("DEPRECATION")
+                            val l = packageManager.getInstalledPackages(0).map { it.packageName }
+                            result.success(l)
+                        } catch (e: Exception) {
+                            result.error("ERR", e.message, null)
+                        }
+                    }
+
+                    "storage" -> {
+                        try {
+                            val sf = StatFs(Environment.getExternalStorageDirectory().path)
+                            val m = HashMap<String, Long>()
+                            m["total"] = sf.totalBytes
+                            m["free"] = sf.availableBytes
+                            result.success(m)
+                        } catch (e: Exception) {
+                            result.error("ERR", e.message, null)
+                        }
                     }
 
                     else -> result.notImplemented()
