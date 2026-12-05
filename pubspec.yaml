@@ -1,0 +1,21 @@
+name: shield_app
+description: درع الحماية - فحص الفيروسات وفرز الصور
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.5.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  photo_manager: ^3.5.1
+  permission_handler: ^11.3.1
+  shared_preferences: ^2.3.2
+  crypto: ^3.0.5
+  http: ^1.2.2
+
+flutter:
+  uses-material-design: true
